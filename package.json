@@ -116,5 +116,6 @@
   "publishConfig": {
     "access": "public",
     "tag": "latest"
-  }
+  },
+  "_upgradePolicy": "Majors are not taken blindly. As of this change, these are deliberately held: typescript 5->7, vitest 4->5, zod 3->4, chokidar 4->6. Each changes semantics the suite depends on, so each is a separate change with its own verification. Minor and patch updates are taken."
 }
