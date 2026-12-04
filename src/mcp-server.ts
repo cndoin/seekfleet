@@ -317,10 +317,10 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
         tags: z.array(z.string()).optional().describe("Tags for cluster routing"),
         label: z.string().optional().describe("Human-readable label"),
         role: z
-          .union([z.string(), z.record(z.unknown())])
+          .union([z.string(), z.record(z.string(), z.unknown())])
           .optional()
           .describe(ROLE_DESCRIPTION),
-        verify: z.array(z.record(z.unknown())).optional().describe(VERIFY_DESCRIPTION),
+        verify: z.array(z.record(z.string(), z.unknown())).optional().describe(VERIFY_DESCRIPTION),
         thinkingTokenBudget: z.number().int().positive().optional().describe("思考 token 预算；超出只记录不禁行"),
         effort: z.enum(["low", "medium", "high"]).optional().describe("工作量档位，用于上层决定并行度"),
         selfRepair: SELF_REPAIR_SCHEMA,
@@ -531,10 +531,10 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
         timeoutMs: z.number().int().positive().optional(),
         label: z.string().optional(),
         role: z
-          .union([z.string(), z.record(z.unknown())])
+          .union([z.string(), z.record(z.string(), z.unknown())])
           .optional()
           .describe(ROLE_DESCRIPTION),
-        verify: z.array(z.record(z.unknown())).optional().describe(VERIFY_DESCRIPTION),
+        verify: z.array(z.record(z.string(), z.unknown())).optional().describe(VERIFY_DESCRIPTION),
         thinkingTokenBudget: z.number().int().positive().optional(),
         effort: z.enum(["low", "medium", "high"]).optional(),
         selfRepair: SELF_REPAIR_SCHEMA,
@@ -690,10 +690,10 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
               critical: z.boolean().optional(),
               includeDependencyResults: z.boolean().optional(),
               role: z
-                .union([z.string(), z.record(z.unknown())])
+                .union([z.string(), z.record(z.string(), z.unknown())])
                 .optional()
                 .describe(ROLE_DESCRIPTION),
-              verify: z.array(z.record(z.unknown())).optional().describe(VERIFY_DESCRIPTION),
+              verify: z.array(z.record(z.string(), z.unknown())).optional().describe(VERIFY_DESCRIPTION),
               effort: z.enum(["low", "medium", "high"]).optional(),
               selfRepair: SELF_REPAIR_SCHEMA,
             }),
@@ -984,7 +984,7 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
         "inter-agent 32.3% / verification 23.5%)对照。",
       inputSchema: {
         trace: z
-          .record(z.unknown())
+          .record(z.string(), z.unknown())
           .optional()
           .describe(
             "单条轨迹。字段: task / roleName / answer / exitCode / aborted / errorCode / " +
@@ -992,7 +992,7 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
               "declaredMaxToolCalls / upstream([{id,answer}]) / dependencyResultsInjected / " +
               "verification({ok,unknownKinds,checks}) / roleAudit({ok,violations})",
           ),
-        traces: z.array(z.record(z.unknown())).optional().describe("多条轨迹；提供则返回聚合报告"),
+        traces: z.array(z.record(z.string(), z.unknown())).optional().describe("多条轨迹；提供则返回聚合报告"),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
