@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DshClient } from "../src/dsh-client.js";
+import { DagExecutor } from "../src/task-dag.js";
 
 let root: string;
 let dshHome: string;
@@ -41,6 +42,39 @@ describe("DshClient streaming", () => {
     expect(exitAt - firstAt).toBeGreaterThanOrEqual(400);
     expect(events.some((event) => event.kind === "answer")).toBe(true);
     expect(events.at(-1)?.kind).toBe("exit");
+  });
+
+
+  // POSIX reports the terminating signal separately from a numeric exit code.
+  // Use a self-terminating synthetic child, not an actual model or service.
+  it.skipIf(process.platform === "win32")("does not pass a signal-terminated partial answer to dependent DAG nodes", async () => {
+    writeFileSync(
+      join(root, "lib", "bin.js"),
+      "process.stdout.write(JSON.stringify({type:'answer',answer:'synthetic partial'})+'\\n',()=>process.kill(process.pid,'SIGTERM'));",
+    );
+    const client = new DshClient({ dshModuleRoot: root, dshHome });
+    const calls: string[] = [];
+    const executor = new DagExecutor(async (task) => {
+      calls.push(task.task);
+      return { result: await client.run({ ...task, timeoutMs: 3000 }) };
+    });
+    const result = await executor.run({
+      nodes: [
+        { id: "interrupted", task: "synthetic worker" },
+        { id: "dependent", task: "must not run", dependsOn: ["interrupted"] },
+      ],
+      abortOnFailure: false,
+    });
+    const interrupted = result.nodes.find((node) => node.id === "interrupted");
+    expect(interrupted?.status).toBe("failed");
+    expect(interrupted?.result?.answer).toBe("synthetic partial");
+    expect(interrupted?.result?.exitCode).toBeNull();
+    expect(interrupted?.result?.error?.code).toBe("ABORTED");
+    expect(interrupted?.result?.error?.message).toContain("SIGTERM");
+    expect(result.nodes.find((node) => node.id === "dependent")?.status).toBe("skipped");
+    expect(result.failed).toEqual(["interrupted"]);
+    expect(result.aborted).toBe(false);
+    expect(calls).toEqual(["synthetic worker"]);
   });
 
   it("keeps event sequence numbers unique across stdout and stderr", async () => {
