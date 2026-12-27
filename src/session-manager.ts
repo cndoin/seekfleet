@@ -1,8 +1,8 @@
 // session-manager.ts - lifecycle manager for long-running DSH sessions.
 //
 // Wraps SessionStore (durable) with an in-memory map of live executions
-// (AbortController + PID). On startup it scans for "running" sessions and
-// marks them as "paused" so the MCP server can rehydrate them safely.
+// (AbortController + PID). On startup only orphaned "running" sessions are
+// marked "paused"; another live owner may still be serving the same DSH home.
 
 import { ensureDshHome, resolveDsh } from "./install.js";
 import { SessionStore, type SessionRecord, type SessionStatus, type SessionCheckpoint } from "./session.js";
@@ -10,6 +10,20 @@ import { PolicyEnforcer, type ExecutionContext } from "./policy-enforcer.js";
 import { CostTracker } from "./cost-tracker.js";
 import { DshClient, summarize } from "./dsh-client.js";
 import type { DshEvent, DshResult, DshTask } from "./types.js";
+
+/** A liveness probe only; never signal or terminate a PID from the record.
+ * On errors other than ESRCH, conservatively assume the process still exists.
+ * PID reuse may delay recovery, which is safer than repeating a live task.
+ */
+function ownerMayBeAlive(pid: number | undefined): boolean {
+  if (!Number.isSafeInteger(pid) || !pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
 
 interface LiveExecution {
   abort: AbortController;
@@ -82,7 +96,13 @@ export class SessionManager {
   private rehydrate(): void {
     const running = this.store.findByStatus("running");
     for (const r of running) {
-      this.store.setStatus(r.runId, "paused", { pid: undefined });
+      // Recheck under the file lock: the owner may have completed the run
+      // since the list snapshot was read.
+      this.store.patchFresh(r.runId, (current) =>
+        current.status === "running" && !ownerMayBeAlive(current.pid)
+          ? { ...current, status: "paused", pid: undefined }
+          : null,
+      );
     }
   }
 
@@ -93,7 +113,8 @@ export class SessionManager {
 
   /** Start a queued/paused session. Returns the runId. */
   async start(runId: string, opts: StartOptions = {}): Promise<SessionRecord> {
-    const rec = this.store.load(runId);
+    if (this.live.has(runId)) throw new Error("session already running: " + runId);
+    const rec = this.store.readFresh(runId);
     if (!rec) throw new Error("session not found: " + runId);
     if (rec.status === "running") throw new Error("session already running: " + runId);
     if (rec.status === "succeeded" || rec.status === "failed" || rec.status === "cancelled") {
@@ -111,8 +132,14 @@ export class SessionManager {
       this.policy.assert(task, opts.ctx ?? {});
     }
 
-    // Mark running + reset startedAt
-    const updated = this.store.setStatus(runId, "running");
+    // Claim atomically against the latest disk snapshot. Two clients which
+    // both observed queued must not start the same task.
+    const updated = this.store.patchFresh(runId, (current) => {
+      if (current.status !== "queued" && current.status !== "paused") {
+        throw new Error("session not startable: " + runId + " (" + current.status + ")");
+      }
+      return { ...current, status: "running", pid: process.pid, startedAt: current.startedAt ?? Date.now() };
+    });
     if (!updated) throw new Error("session lost mid-start: " + runId);
 
     const abort = new AbortController();
@@ -189,7 +216,7 @@ export class SessionManager {
     } finally {
       this.flushEvents(runId);
       this.live.delete(runId);
-      const patches: Partial<SessionRecord> = {};
+      const patches: Partial<SessionRecord> = { pid: undefined };
       if (finalResult) patches.result = finalResult;
       if (finalError) patches.error = finalError;
       this.store.setStatus(runId, outcome, patches);
@@ -230,20 +257,29 @@ export class SessionManager {
 
   /** PART-3-A: cancel a running session. */
   cancel(runId: string): SessionRecord | null {
-    const record = this.store.load(runId);
-    if (!record) return null;
-    if (record.status === "succeeded" || record.status === "failed" || record.status === "cancelled") return record;
     const live = this.live.get(runId);
     if (live) {
+      const record = this.store.load(runId);
+      if (!record) return null;
+      if (record.status === "cancelled") return record;
       live.abort.abort();
       // The runner's signal will trigger; runSession will finalize as cancelled.
+      return this.store.setStatus(runId, "cancelled");
     }
-    return this.store.setStatus(runId, "cancelled");
+    return this.store.patchFresh(runId, (record) => {
+      if (record.status === "succeeded" || record.status === "failed" || record.status === "cancelled") return null;
+      if (record.status === "running" && ownerMayBeAlive(record.pid)) {
+        // An AbortController exists only in the owning manager. Do not claim
+        // this task stopped when another process is still executing it.
+        throw new Error("running session must be cancelled through its owning manager process: " + runId);
+      }
+      return { ...record, status: "cancelled", pid: undefined, finishedAt: Date.now() };
+    });
   }
 
   /** Resume a crash-paused session by restarting its idempotent task. */
   async resume(runId: string, opts: StartOptions = {}): Promise<SessionRecord> {
-    const rec = this.store.load(runId);
+    const rec = this.status(runId);
     if (!rec) throw new Error("session not found: " + runId);
     if (rec.status !== "paused") throw new Error("only paused sessions can be resumed: " + runId);
     return this.start(runId, opts);
@@ -251,12 +287,12 @@ export class SessionManager {
 
   /** Get the latest snapshot. */
   status(runId: string): SessionRecord | null {
-    return this.store.load(runId);
+    return this.live.has(runId) ? this.store.load(runId) : this.store.readFresh(runId);
   }
 
   /** Get events since the given seq. */
   events(runId: string, sinceSeq = 0, limit = 200): { events: DshEvent[]; lastSeq: number; hasMore: boolean } {
-    const rec = this.store.load(runId);
+    const rec = this.status(runId);
     if (!rec) return { events: [], lastSeq: sinceSeq, hasMore: false };
     const available = rec.events.filter((e) => e.seq > sinceSeq);
     const events = available.slice(0, limit);
@@ -269,7 +305,7 @@ export class SessionManager {
 
   /** Get the final result if status is succeeded. */
   result(runId: string): { result?: DshResult; error?: { message: string; code?: string } } {
-    const rec = this.store.load(runId);
+    const rec = this.status(runId);
     if (!rec) return {};
     return { result: rec.result, error: rec.error };
   }

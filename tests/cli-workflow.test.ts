@@ -1,28 +1,31 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const project = resolve(import.meta.dirname, "..");
 let compiled: string;
 let fixture: string;
 let clusterId: string;
 
+function cliEnv() {
+  return {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    HOME: fixture,
+    USERPROFILE: fixture,
+    TMP: fixture,
+    TEMP: fixture,
+    TMPDIR: fixture,
+    DSH_HOME: join(fixture, "home"),
+    DSH_MODULE_ROOT: join(fixture, "fake-dsh"),
+  };
+}
 function cli(...args: string[]) {
   return spawnSync(process.execPath, [join(compiled, "bin", "seekfleet.js"), ...args], {
     cwd: fixture,
-    env: {
-      PATH: process.env.PATH,
-      SystemRoot: process.env.SystemRoot,
-      HOME: fixture,
-      USERPROFILE: fixture,
-      TMP: fixture,
-      TEMP: fixture,
-      TMPDIR: fixture,
-      DSH_HOME: join(fixture, "home"),
-      DSH_MODULE_ROOT: join(fixture, "fake-dsh"),
-    },
+    env: cliEnv(),
     encoding: "utf8",
     timeout: 15_000,
   });
@@ -53,7 +56,18 @@ beforeAll(() => {
   writeFileSync(
     join(dsh, "lib", "bin.js"),
     `
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 const task = process.argv.at(-1);
+if (task === "hold-for-session") {
+  const marker = join(process.env.HOME, "worker-ready");
+  const release = join(process.env.HOME, "worker-release");
+  writeFileSync(marker, "ready");
+  const deadline = Date.now() + 15000;
+  while (!existsSync(release) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
 console.log(JSON.stringify({type:"answer",answer: task === "fail" ? "partial" : task}));
 if (task === "fail") process.exitCode = 7;
 `,
@@ -136,5 +150,60 @@ describe("compiled CLI workflows using an isolated synthetic worker", () => {
     expect(out.nodes.find((node: { id: string }) => node.id === "blocked").status).toBe("skipped");
     expect(out.nodes.find((node: { id: string }) => node.id === "join").answer).toContain("dependency-results");
     expect(out.nodes.find((node: { id: string }) => node.id === "recover").answer).toContain('"status": "skipped"');
+  }, 30_000);
+  it("separate CLI status does not mark a live session crash-paused or allow a duplicate resume", async () => {
+    const created = cli("session", "create", "--task", "hold-for-session");
+    expect(created.status, created.stderr).toBe(0);
+    const runId = JSON.parse(created.stdout).runId;
+    const worker = spawn(
+      process.execPath,
+      [join(compiled, "bin", "seekfleet.js"), "session", "start", "--run-id", runId],
+      {
+        cwd: fixture,
+        env: cliEnv(),
+        stdio: "ignore",
+      },
+    );
+    const done = new Promise<number | null>((resolve, reject) => {
+      worker.on("error", reject);
+      worker.on("close", resolve);
+    });
+    try {
+      const ready = join(fixture, "worker-ready");
+      const deadline = Date.now() + 5000;
+      while (!existsSync(ready) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(existsSync(ready)).toBe(true);
+      const status = cli("session", "status", "--run-id", runId);
+      expect(status.status, status.stderr).toBe(0);
+      expect(JSON.parse(status.stdout).status).toBe("running");
+      const resume = cli("session", "resume", "--run-id", runId);
+      expect(resume.status).toBe(1);
+      expect(resume.stderr).toMatch(/paused|running/i);
+      const cancel = cli("session", "cancel", "--run-id", runId);
+      expect(cancel.status).toBe(1);
+      expect(cancel.stderr).toMatch(/owner|running|process/i);
+      expect(JSON.parse(cli("session", "status", "--run-id", runId).stdout).status).toBe("running");
+    } finally {
+      writeFileSync(join(fixture, "worker-release"), "release");
+      expect(await done).toBe(0);
+    }
+    const final = cli("session", "status", "--run-id", runId);
+    expect(JSON.parse(final.stdout).status).toBe("succeeded");
+    expect(JSON.parse(final.stdout).result.answer).toBe("hold-for-session");
+  }, 30_000);
+  it("resumes an orphaned legacy running record through a fresh CLI", () => {
+    const created = cli("session", "create", "--task", "resumed-synthetic");
+    expect(created.status, created.stderr).toBe(0);
+    const runId = JSON.parse(created.stdout).runId;
+    const path = join(fixture, "home", "sessions", runId + ".json");
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    // The old runtime persisted running records without an owner PID.
+    writeFileSync(path, JSON.stringify({ ...record, status: "running" }));
+    const resumed = cli("session", "resume", "--run-id", runId);
+    expect(resumed.status, resumed.stderr).toBe(0);
+    const final = JSON.parse(cli("session", "status", "--run-id", runId).stdout);
+    expect(final.status).toBe("succeeded");
+    expect(final.result.answer).toBe("resumed-synthetic");
+    expect(final.pid).toBeUndefined();
   }, 30_000);
 });

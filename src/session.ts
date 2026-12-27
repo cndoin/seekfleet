@@ -41,7 +41,7 @@ export interface SessionRecord {
   updatedAt: number;
   startedAt?: number;
   finishedAt?: number;
-  /** process PID if running */
+  /** PID of the manager process that owns the live execution, if running */
   pid?: number;
   /** last event seq */
   lastSeq: number;
@@ -117,20 +117,29 @@ export class SessionStore {
   }
 
   load(runId: string): SessionRecord | null {
+    const cached = this.cache.get(runId);
+    if (cached) return cached;
+    return this.readFresh(runId);
+  }
+
+  /** Read the durable snapshot rather than a potentially stale observer cache. */
+  readFresh(runId: string): SessionRecord | null {
     let path: string;
     try {
       path = this.pathFor(runId);
     } catch {
       return null;
     }
-    const cached = this.cache.get(runId);
-    if (cached) return cached;
     try {
-      if (!existsSync(path)) return null;
+      if (!existsSync(path)) {
+        this.cache.delete(runId);
+        return null;
+      }
       const rec = JSON.parse(readFileSync(path, "utf8")) as SessionRecord;
       this.cache.set(runId, rec);
       return rec;
     } catch {
+      this.cache.delete(runId);
       return null;
     }
   }
@@ -219,6 +228,28 @@ export class SessionStore {
     return this.patchInternal(runId, patch, false);
   }
 
+  /** Compare/update durable lifecycle state under a cross-process lock.
+   * A null patch is a no-op. For lifecycle observers, never base a write on
+   * cached disk state: another manager may have claimed/completed the session.
+   */
+  patchFresh(runId: string, patch: (rec: SessionRecord) => SessionRecord | null): SessionRecord | null {
+    let path: string;
+    try {
+      path = this.pathFor(runId);
+    } catch {
+      return null;
+    }
+    return withFileLockSync(path + ".lock", () => {
+      const rec = this.readFresh(runId);
+      if (!rec) return null;
+      const updated = patch({ ...rec });
+      if (!updated) return rec;
+      updated.updatedAt = Date.now();
+      this.save(updated);
+      return updated;
+    });
+  }
+
   /** Append an event to the session. Bounded by MAX_EVENTS_PER_SESSION (FIFO drop). */
   appendEvent(runId: string, evt: DshEvent): SessionRecord | null {
     return this.appendEvents(runId, [evt]);
@@ -272,14 +303,8 @@ export class SessionStore {
     const out: SessionRecord[] = [];
     for (const entry of readdirSync(this.dir)) {
       if (!entry.endsWith(".json")) continue;
-      const runId = entry.slice(0, -".json".length);
-      // Live records win over the file; unknown records are parsed but not
-      // cached, so listing thousands of sessions cannot grow memory.
-      const cached = this.cache.get(runId);
-      if (cached) {
-        out.push(cached);
-        continue;
-      }
+      // Deferred local updates were flushed above. Read the latest disk
+      // snapshot instead of stale state from another manager's lifetime.
       try {
         out.push(JSON.parse(readFileSync(join(this.dir, entry), "utf8")) as SessionRecord);
       } catch {

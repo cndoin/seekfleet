@@ -870,16 +870,20 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
     {
       title: "Cancel a running session",
       description:
-        "Abort the live execution. The session is marked 'cancelled' and its AbortSignal is triggered. The runner is expected to honor the signal.",
+        "Abort the live execution owned by this server. The session is marked 'cancelled' and its AbortSignal is triggered. A session running in another manager must be cancelled there.",
       inputSchema: {
         runId: z.string().min(1),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     async (args) => {
-      const rec = getSessionManager().cancel(args.runId);
-      if (!rec) return toMcpResult(err("NOT_FOUND", "session not found: " + args.runId)) as never;
-      return toMcpResult(ok({ runId: rec.runId, status: rec.status }));
+      try {
+        const rec = getSessionManager().cancel(args.runId);
+        if (!rec) return toMcpResult(err("NOT_FOUND", "session not found: " + args.runId)) as never;
+        return toMcpResult(ok({ runId: rec.runId, status: rec.status }));
+      } catch (e: unknown) {
+        return toMcpResult(err("SESSION_CANCEL_FAILED", e instanceof Error ? e.message : String(e))) as never;
+      }
     },
   );
 

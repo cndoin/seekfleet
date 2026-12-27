@@ -159,4 +159,42 @@ describe("SessionManager", () => {
     const { error } = failing.result(r.runId);
     expect(error?.code).toBe("EXIT_NONZERO");
   });
+  it("rejects duplicate starts from managers sharing a home and keeps observer status fresh", async () => {
+    let invocations = 0;
+    let observedAbort = false;
+    const slow = new SessionManager({
+      dshHome: dir,
+      runner: async (_task, ctx) => {
+        invocations++;
+        return new Promise<DshResult>((_resolve, reject) => {
+          ctx.signal.addEventListener("abort", () => {
+            observedAbort = true;
+            reject(new Error("synthetic cancellation"));
+          });
+        });
+      },
+    });
+    const r = slow.create({ task: "once" });
+    const observer = new SessionManager({
+      dshHome: dir,
+      runner: async () => {
+        invocations++;
+        throw new Error("duplicate execution");
+      },
+    });
+    expect(observer.status(r.runId)?.status).toBe("queued");
+    try {
+      await slow.start(r.runId);
+      await expect(observer.start(r.runId)).rejects.toThrow(/running/);
+      expect(observer.status(r.runId)?.status).toBe("running");
+      expect(() => observer.cancel(r.runId)).toThrow(/owning manager/);
+      expect(invocations).toBe(1);
+    } finally {
+      slow.cancel(r.runId);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(observedAbort).toBe(true);
+    expect(observer.status(r.runId)?.status).toBe("cancelled");
+    expect(observer.status(r.runId)?.pid).toBeUndefined();
+  });
 });
