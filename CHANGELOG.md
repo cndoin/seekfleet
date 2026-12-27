@@ -69,6 +69,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   released rather than confirmed on such a run.
 
 ### Fixed
+- **DAG parallelism cannot override the cluster ceiling.** Request-level
+  `maxParallel` now only tightens `maxParallelSubtasks`, and invalid parallel
+  limits (including NaN, infinity, zero, fractions and unsafe integers) are
+  rejected before launching tasks instead of silently clamping or stalling.
+- **DAG skips now propagate transitively.** A critical grandchild of a failed
+  branch no longer runs using missing dependency output. With
+  `abortOnFailure: false`, marking pending nodes skipped counts as progress,
+  so an explicit noncritical recovery still runs regardless of node list order,
+  and a graph ending in skips is not falsely reported as aborted.
 - **The streaming path bypassed the whole governance layer.** `cluster.stream()`
   only inspected the exit code and the `error` events, so a run that exited 0 while
   violating its role contract — or failing every acceptance rule — was recorded as

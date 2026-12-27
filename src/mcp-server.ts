@@ -703,7 +703,7 @@ export async function serveMcp(opts: ServeMcpOptions = {}): Promise<void> {
         abortOnFailure: z.boolean().optional(),
         maxDependencyChars: z.number().int().positive().max(100_000).optional(),
         maxNodes: z.number().int().positive().optional().describe("节点数上限，防止过度拆分"),
-        maxParallel: z.number().int().positive().optional().describe("并行度上限"),
+        maxParallel: z.number().int().positive().optional().describe("并行度上限，只能收紧集群硬上限"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },

@@ -141,6 +141,17 @@ await fleet.clusterShutdown(clusterId);
 
 Routing strategies include `least-loaded`, `round-robin`, `tag`, `adaptive`, and `random`.
 
+With DAG `abortOnFailure: false`, a blocked critical branch is skipped (including
+nodes depending on skipped nodes), while independent branches still run. A node
+explicitly marked `critical: false` may consume failed or skipped dependency
+statuses for recovery. A graph finishing its remaining nodes by skipping them is
+not an abort; inspect the per-node statuses and failure list.
+
+DAG concurrency is always bounded by the smallest applicable limit:
+`concurrency` (default 4), caller `maxParallel` (optional), and the cluster's
+`maxParallelSubtasks` (default 8). All explicitly supplied parallel limits
+must be positive safe integers. A task cannot raise its cluster's hard ceiling.
+
 ## Making many agents behave like one organization
 
 Splitting work across agents is lossy: every hand-off can only lose information,

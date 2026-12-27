@@ -26,7 +26,7 @@ import { WorkspaceSync } from "./workspace-sync.js";
 import { CapabilityRegistry } from "./capability-registry.js";
 import { MetricsRegistry } from "./metrics.js";
 import { PolicyEnforcer } from "./policy-enforcer.js";
-import { DagExecutor } from "./task-dag.js";
+import { DagExecutor, assertParallelism } from "./task-dag.js";
 import { ReplayRecorder } from "./replay-recorder.js";
 import {
   DEPARTMENTS,
@@ -165,6 +165,10 @@ export class DshCluster extends EventEmitter {
       policy,
       ...rest
     } = opts;
+    // Validate the cluster ceiling before discovery, registry writes, or
+    // creating any instances. Invalid options must not silently relax a cap.
+    assertParallelism(rest.maxParallelSubtasks, "maxParallelSubtasks");
+    this.maxParallelSubtasks = rest.maxParallelSubtasks ?? 8;
     this.spec = rest;
     this.clientOpts = client ?? {};
     // Resolve the runtime identity once. Both lookups can be expensive (module
@@ -178,7 +182,6 @@ export class DshCluster extends EventEmitter {
     this.useBreaker = enableBreaker ?? true;
 
     // effort scaling：并行度上限同时受集群闸门和当前实例数约束。
-    this.maxParallelSubtasks = Math.max(1, rest.maxParallelSubtasks ?? 8);
     this.effortPolicy = {
       low: Math.max(1, Math.min(rest.effortPolicy?.low ?? DEFAULT_EFFORT_POLICY.low, this.maxParallelSubtasks)),
       medium: Math.max(
@@ -991,13 +994,15 @@ export class DshCluster extends EventEmitter {
    * 更小的 concurrency，但不能越过集群的 effort 闸门。
    */
   async runDag(spec: DagSpec): Promise<ReturnType<DagExecutor["run"]>> {
+    // Validate before clamping (e.g. Infinity is not a valid caller cap).
+    assertParallelism(spec.maxParallel, "maxParallel");
     const executor = new DagExecutor(async (t) => {
       const r = await this.route(t);
       return { result: r, instance: r.instance, cached: r.cached };
     });
     return await executor.run({
       ...spec,
-      maxParallel: spec.maxParallel ?? this.maxParallelSubtasks,
+      maxParallel: Math.min(spec.maxParallel ?? this.maxParallelSubtasks, this.maxParallelSubtasks),
     });
   }
 

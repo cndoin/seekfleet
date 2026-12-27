@@ -44,6 +44,40 @@ describe("DagExecutor", () => {
     expect(r.failed).toEqual([]);
   });
 
+  it("validates parallelism even for an empty graph", async () => {
+    // Empty inputs keep the test bounded even if an old implementation would
+    // spin forever on a nonempty graph with NaN (slice returns an empty wave).
+    const exec = new DagExecutor(buildRunner({}));
+    for (const field of ["concurrency", "maxParallel"] as const) {
+      for (const value of [NaN, Infinity, -Infinity, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        await expect(exec.run({ nodes: [], [field]: value })).rejects.toThrow(new RegExp(field));
+      }
+    }
+  });
+
+  it("rejects invalid finite parallelism before dispatching any tasks", async () => {
+    let calls = 0;
+    const exec = new DagExecutor(async (task) => {
+      calls++;
+      return buildRunner({})(task);
+    });
+    const nodes = [{ id: "a", task: "a" }];
+    for (const field of ["concurrency", "maxParallel"] as const) {
+      for (const value of [0, -1, 1.5, Infinity]) {
+        await expect(exec.run({ nodes, [field]: value })).rejects.toThrow(new RegExp(field));
+      }
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("uses the smaller valid concurrency and maxParallel limits", async () => {
+    const exec = new DagExecutor(buildRunner({}));
+    const nodes = ["a", "b", "c", "d", "e"].map((id) => ({ id, task: id }));
+    const r = await exec.run({ nodes, concurrency: 4, maxParallel: 2 });
+    expect(r.order.map((wave) => wave.length)).toEqual([2, 2, 1]);
+    expect(r.aborted).toBe(false);
+  });
+
   it("respects dependencies (b waits for a)", async () => {
     const exec = new DagExecutor(buildRunner({ a: "A", b: "B", c: "C" }));
     const r = await exec.run({
@@ -126,6 +160,68 @@ describe("DagExecutor", () => {
     });
     expect(r.nodes.find((n) => n.id === "down")?.status).toBe("skipped");
     expect(r.nodes.find((n) => n.id === "bad")?.status).toBe("failed");
+  });
+
+  it("propagates skipped dependencies without aborting unrelated branches", async () => {
+    for (const reverse of [false, true]) {
+      const calls: string[] = [];
+      const exec = new DagExecutor(async (task) => {
+        const name = task.task.split("\n")[0]!;
+        calls.push(name);
+        if (name === "bad") throw new Error("synthetic failure");
+        return buildRunner({})(task);
+      });
+      const nodes = [
+        { id: "bad", task: "bad" },
+        { id: "blocked", task: "blocked", dependsOn: ["bad"] },
+        { id: "publish", task: "must not run", dependsOn: ["blocked"] },
+        { id: "independent", task: "independent" },
+      ];
+      const r = await exec.run({ nodes: reverse ? nodes.reverse() : nodes, abortOnFailure: false });
+      expect(calls.sort()).toEqual(["bad", "independent"]);
+      expect(r.nodes.find((n) => n.id === "blocked")?.status).toBe("skipped");
+      expect(r.nodes.find((n) => n.id === "publish")?.status).toBe("skipped");
+      expect(r.nodes.find((n) => n.id === "independent")?.status).toBe("ok");
+      expect(r.failed).toEqual(["bad"]);
+      expect(r.aborted).toBe(false);
+      expect(r.nodes).toHaveLength(4);
+    }
+  });
+
+  it("does not abort when the last pending node is skipped", async () => {
+    const exec = new DagExecutor(async () => {
+      throw new Error("synthetic failure");
+    });
+    const r = await exec.run({
+      nodes: [
+        { id: "bad", task: "bad" },
+        { id: "blocked", task: "blocked", dependsOn: ["bad"] },
+      ],
+      abortOnFailure: false,
+    });
+    expect(r.nodes.find((n) => n.id === "blocked")?.status).toBe("skipped");
+    expect(r.aborted).toBe(false);
+  });
+
+  it("runs an explicit noncritical recovery after a skipped dependency in reverse order", async () => {
+    let recoveryPrompt = "";
+    const exec = new DagExecutor(async (task) => {
+      if (task.task === "bad") throw new Error("synthetic failure");
+      if (task.task.startsWith("recover")) recoveryPrompt = task.task;
+      return buildRunner({})(task);
+    });
+    const r = await exec.run({
+      nodes: [
+        { id: "recover", task: "recover", dependsOn: ["blocked"], critical: false },
+        { id: "blocked", task: "blocked", dependsOn: ["bad"] },
+        { id: "bad", task: "bad" },
+      ],
+      abortOnFailure: false,
+    });
+    expect(r.order).toEqual([["bad"], ["recover"]]);
+    expect(r.nodes.find((n) => n.id === "recover")?.status).toBe("ok");
+    expect(recoveryPrompt).toContain('"status": "skipped"');
+    expect(r.aborted).toBe(false);
   });
 
   it("marks a node failed when the runner resolves with a failed result", async () => {
