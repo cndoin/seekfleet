@@ -4,7 +4,7 @@
 
 Every MCP tool returns an envelope with `ok`, `data`, or `error`. Branch on `ok`; do not parse the human-readable text when `structuredContent` is available.
 
-Session statuses are `queued`, `running`, `paused`, `succeeded`, `failed`, and `cancelled`. Only `paused` sessions may be resumed. `succeeded`, `failed`, and `cancelled` are terminal.
+Session statuses are `queued`, `running`, `paused`, `succeeded`, `failed`, and `cancelled`. Only `paused` sessions may be resumed. `succeeded`, `failed`, and `cancelled` are terminal. A persisted running session with a live owning process is not crash-paused, even if another CLI or server reads it. A live session may be cancelled through its owning manager (such as the original MCP server); another process cannot trigger that manager's AbortController and returns an explicit error instead of falsely reporting cancellation. Queued or crash-paused sessions can still be cancelled from a separate CLI.
 
 ## Failure handling
 

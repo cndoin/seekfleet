@@ -243,6 +243,31 @@ describe("effort scaling", () => {
     expect(result.nodes).toHaveLength(4);
   });
 
+  it("never lets a caller override the cluster's hard cap upward", async () => {
+    const value = cluster(COMPLIANT_WORKER, { maxParallelSubtasks: 2 });
+    const nodes = ["a", "b", "c", "d"].map((id) => ({ id, task: id }));
+    const broad = await value.runDag({ nodes, concurrency: 4, maxParallel: 100 });
+    expect(broad.order.map((wave) => wave.length)).toEqual([2, 2]);
+    expect(broad.nodes.every((node) => node.status === "ok")).toBe(true);
+    const narrow = await value.runDag({ nodes, concurrency: 4, maxParallel: 1 });
+    expect(narrow.order.map((wave) => wave.length)).toEqual([1, 1, 1, 1]);
+  });
+
+  it("rejects invalid configured cluster parallel caps", () => {
+    for (const maxParallelSubtasks of [NaN, Infinity, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => cluster(COMPLIANT_WORKER, { maxParallelSubtasks })).toThrow(/maxParallelSubtasks/);
+    }
+  });
+
+  it("validates explicit DAG caps before clamping to cluster cap", async () => {
+    const value = cluster(COMPLIANT_WORKER, { maxParallelSubtasks: 2 });
+    // Empty input bounds old behavior with NaN; explicit Infinity must not
+    // become valid solely because the cluster's cap is finite.
+    for (const maxParallel of [NaN, Infinity, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(value.runDag({ nodes: [], maxParallel })).rejects.toThrow(/maxParallel/);
+    }
+  });
+
   it("rejects an over-decomposed DAG instead of running it anyway", async () => {
     const value = cluster(COMPLIANT_WORKER, { maxParallelSubtasks: 8 });
     const nodes = ["a", "b", "c"].map((id) => ({ id, task: "干" }));

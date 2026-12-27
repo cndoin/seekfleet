@@ -139,7 +139,7 @@ export interface DshClusterSpec {
   healthIntervalMs?: number;
   /**
    * 一次 DAG 最多允许多少个并行节点。这是 effort scaling 的硬闸门：
-   * 不明确设上限，模型会倾向于无限拆分。
+   * 不明确设上限，模型会倾向于无限拆分。必须为正的安全整数，默认 8。
    */
   maxParallelSubtasks?: number;
   /** 每个 effort 档位允许的实例数，用于 recommendFanout()。 */
@@ -234,6 +234,7 @@ export interface DagNodeSpec {
 
 export interface DagSpec {
   nodes: DagNodeSpec[];
+  /** Positive safe integer; defaults to 4. */
   concurrency?: number;
   abortOnFailure?: boolean;
   maxDependencyChars?: number;
@@ -243,7 +244,7 @@ export interface DagSpec {
    * 简单问题开出几十个子 agent。超限时直接拒绝执行，而不是替它跑完。
    */
   maxNodes?: number;
-  /** 并行度上限，独立于 concurrency（concurrency 可能来自调用方的默认值）。 */
+  /** Positive safe-integer ceiling independent of concurrency; cannot widen the cluster hard cap. */
   maxParallel?: number;
 }
 

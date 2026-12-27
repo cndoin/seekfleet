@@ -37,6 +37,7 @@ export interface DagNode {
 
 export interface DagSpec {
   nodes: DagNode[];
+  /** Positive safe integer; defaults to 4. */
   concurrency?: number;
   abortOnFailure?: boolean;
   /** optional shared defaults */
@@ -48,7 +49,7 @@ export interface DagSpec {
    * 拆出几十个子 agent。超限时拒绝执行（fast fail），而不是替它跑完再说。
    */
   maxNodes?: number;
-  /** 并行度上限；由集群的 maxParallelSubtasks 注入。 */
+  /** Positive safe-integer ceiling; the caller may only tighten a cluster's limit. */
   maxParallel?: number;
 }
 
@@ -86,6 +87,13 @@ export interface DagResult {
 
 export type NodeRunner = (task: DshTask) => Promise<{ result: DshResult; instance?: string; cached?: boolean }>;
 
+/** Shared runtime validation for direct SDK callers (MCP already validates input). */
+export function assertParallelism(value: number | undefined, field: string): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+    throw new Error(`dag: ${field} must be a positive safe integer`);
+  }
+}
+
 export class DagExecutor {
   constructor(private readonly runner: NodeRunner) {}
 
@@ -93,8 +101,10 @@ export class DagExecutor {
     const startedAt = Date.now();
     const abortOnFailure = spec.abortOnFailure ?? true;
     // 并行度同时受调用方声明和集群/上层注入的闸门约束，取更小者。
+    assertParallelism(spec.concurrency, "concurrency");
+    assertParallelism(spec.maxParallel, "maxParallel");
     const declaredConcurrency = spec.concurrency ?? 4;
-    const concurrency = Math.max(1, Math.min(declaredConcurrency, spec.maxParallel ?? Number.POSITIVE_INFINITY));
+    const concurrency = Math.min(declaredConcurrency, spec.maxParallel ?? declaredConcurrency);
     // effort scaling 的硬闸门：拆分本身就是有损的（每次交接只丢信息不增加信息），
     // 一个 50 节点的 DAG 多半是「被拆多了」而不是「真的需要 50 步」。
     if (spec.maxNodes !== undefined && spec.nodes.length > spec.maxNodes) {
@@ -128,13 +138,15 @@ export class DagExecutor {
 
     while (pending.size > 0 && !aborted) {
       const ready: DagNode[] = [];
+      const pendingBefore = pending.size;
       for (const id of pending) {
         const node = byId.get(id)!;
         const deps = node.dependsOn ?? [];
         const allDepsDone = deps.every((d) => nodeResults.has(d));
-        const anyDepFailed = deps.some((d) => failed.includes(d));
+        const anyDepFailed = deps.some((d) => failed.includes(d) || nodeResults.get(d)?.status === "skipped");
         if (anyDepFailed && node.critical !== false) {
-          // Skip — critical default true, skip on dep failure
+          // A skipped dependency has no successful output either. Propagate
+          // the skip so later critical tasks cannot act on missing results.
           const r: DagNodeResult = {
             id,
             status: "skipped",
@@ -151,6 +163,10 @@ export class DagExecutor {
         if (allDepsDone) ready.push(node);
       }
       if (ready.length === 0) {
+        // Skips are progress. If an earlier node in the iteration was
+        // waiting for one we just skipped, revisit it on the next pass.
+        // Finishing entirely by skips is not an abort.
+        if (pending.size < pendingBefore) continue;
         // No progress possible; abort.
         aborted = true;
         break;

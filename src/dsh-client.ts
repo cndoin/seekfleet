@@ -160,9 +160,9 @@ export class DshClient extends EventEmitter {
 
     const queue = makeAsyncQueue<DshEvent>();
 
-    // Set when the child could not be spawned at all, so the terminal event
-    // carries a reason instead of looking like a quiet, successful exit.
-    let spawnErrorMessage: string | undefined;
+    // Preserve why a child never started or terminated by a signal, instead
+    // of treating a null exit code as a quiet, successful exit.
+    let terminalErrorMessage: string | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
     const killTree = (signal: NodeJS.Signals) => killProcessTree(proc, signal);
     // Every force-kill arms the same slot. Assigning without clearing leaked
@@ -309,7 +309,7 @@ export class DshClient extends EventEmitter {
             exitCode,
             durationMs: Date.now() - start,
             aborted,
-            ...(spawnErrorMessage ? { message: spawnErrorMessage } : {}),
+            ...(terminalErrorMessage ? { message: terminalErrorMessage } : {}),
           },
         };
         queue.push(finalEvt);
@@ -317,7 +317,17 @@ export class DshClient extends EventEmitter {
         queue.end();
         resolveP();
       };
-      proc.once("close", (code) => finish(code));
+      proc.once("close", (code, signal) => {
+        // Node reports signal termination as a null exit code. A child can
+        // be killed independently of our timeout or AbortSignal, even after
+        // producing a partial answer. It must never look like a success to
+        // the DAG, result cache, or circuit breaker.
+        if (signal !== null) {
+          aborted = true;
+          terminalErrorMessage ??= "dsh terminated by signal " + signal;
+        }
+        finish(code);
+      });
       proc.once("error", (err) => {
         // A child that never started (ENOENT / EACCES / EBADF on spawn) must
         // not be reported as a clean exit. `finish(null)` alone produced a
@@ -326,7 +336,7 @@ export class DshClient extends EventEmitter {
         // executor, the result cache and MCP all key off `error`, so they
         // cached and served a run that never happened.
         aborted = true;
-        spawnErrorMessage = `failed to spawn dsh: ${err instanceof Error ? err.message : String(err)}`;
+        terminalErrorMessage = `failed to spawn dsh: ${err instanceof Error ? err.message : String(err)}`;
         finish(null);
       });
     });

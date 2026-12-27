@@ -51,6 +51,26 @@ describe("DshCluster integration", () => {
     expect(value.status().instances.every((instance) => instance.inFlight === 0)).toBe(true);
   });
 
+  it("never dispatches a critical grandchild of a failed task", async () => {
+    const value = cluster(
+      "const prompt = process.argv.at(-1); if (prompt === 'bad') process.exitCode=2; " +
+        "else console.log(JSON.stringify({type:'answer',answer:prompt}));",
+    );
+    const result = await value.runDag({
+      nodes: [
+        { id: "bad", task: "bad" },
+        { id: "blocked", task: "blocked", dependsOn: ["bad"] },
+        { id: "publish", task: "must not execute", dependsOn: ["blocked"] },
+        { id: "independent", task: "independent" },
+      ],
+      abortOnFailure: false,
+    });
+    expect(result.order.flat().sort()).toEqual(["bad", "independent"]);
+    expect(result.nodes.find((node) => node.id === "publish")?.status).toBe("skipped");
+    expect(result.nodes.find((node) => node.id === "independent")?.result?.answer).toBe("independent");
+    expect(result.aborted).toBe(false);
+  });
+
   it("records a soft process failure exactly once in the breaker", async () => {
     const value = cluster("process.exitCode=2;", {
       instances: [{ label: "a" }],
