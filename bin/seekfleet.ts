@@ -10,7 +10,7 @@
 //   serve-mcp                                   - run the MCP stdio server
 //   demo                                        - run examples/cluster-demo.mjs
 
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { spawn } from "node:child_process";
 import { SeekFleet } from "../src/index.js";
 import { addEntry, getEntry, removeEntry, listEntries } from "../src/registry.js";
@@ -166,9 +166,22 @@ async function main() {
           timeoutMs: opts.timeout,
         });
       });
-      if (!result) return;
+      if (!result) {
+        process.exitCode = 1;
+        return;
+      }
+      const failure =
+        result.error?.message ??
+        (typeof result.exitCode === "number" && result.exitCode !== 0
+          ? "dsh exited with code " + result.exitCode
+          : undefined);
       if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else if (failure)
+        console.error("seekfleet: route failed [" + (result.error?.code ?? "EXIT_NONZERO") + "]: " + failure);
       else console.log("[" + result.instance + "] " + (result.answer || "(no answer)"));
+      // A resolved failure is not a successful invocation, even if it contains
+      // a partial answer. Keep the full result in JSON for diagnostic users.
+      if (failure) process.exitCode = 1;
     });
 
   cluster
@@ -349,7 +362,18 @@ async function main() {
     .description("run a DAG of dependent tasks on a cluster")
     .requiredOption("--id <clusterId>", "cluster id")
     .requiredOption("--nodes <json>", "JSON array of {id, task, dependsOn?, profile?, tags?, timeoutMs?, critical?}")
-    .option("--concurrency <n>", "parallel workers", (v: string) => parseInt(v, 10), 4)
+    .option(
+      "--concurrency <n>",
+      "parallel workers",
+      (v: string) => {
+        const n = Number(v);
+        if (!/^\+?\d+$/.test(v.trim()) || !Number.isSafeInteger(n) || n <= 0) {
+          throw new InvalidArgumentError("DAG concurrency must be a positive safe integer");
+        }
+        return n;
+      },
+      4,
+    )
     .option("--no-abort-on-failure", "continue after a critical node fails")
     .action(async (opts) => {
       // Clusters only exist in-process, so the DAG must run against a cluster
